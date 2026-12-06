@@ -1,0 +1,12 @@
+{
+  "publicVendorSites": [
+    "anthropic.com", "www.anthropic.com", "docs.anthropic.com", "support.anthropic.com", "status.anthropic.com",
+    "claude.com", "www.claude.com", "code.claude.com", "support.claude.com", "status.claude.com", "downloads.claude.ai"
+  ],
+  "vendorZones": ["anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com", "claudemcpcontent.com"],
+  "telemetryHosts": [
+    "http-intake.logs.us5.datadoghq.com", "browser-intake-us5-datadoghq.com", "cdn.growthbook.io"
+  ],
+  "deniedResolvedAddresses": ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"],
+  "filesystem": {"disabled": true, "denyRead": [], "allowWrite": [], "denyWrite": []}
+}

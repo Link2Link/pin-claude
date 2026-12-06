@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -eu
+umask 077
+runtime=$(dirname "$(realpath -- "$0")")
+# Each release lives in <installation>/releases/<checksum>.
+root=$(cd "$runtime/../.." && pwd -P)
+policy="$root/config/policy.json"
+audit_dir="$root/state/audit"
+[[ ! -d "$root/tools/node/node_modules/.bin" ]] || export PATH="$root/tools/node/node_modules/.bin:$PATH"
+[[ ! -x "$root/tools/cli/node_modules/.bin/claude" ]] || export PATH="$root/tools/cli/node_modules/.bin:$PATH"
+mkdir -p "$audit_dir"
+
+summary() {
+  awk -F '\t' '
+    $2 == "ALLOW" || $2 == "BLOCK" { count[$2 "\t" $3]++; total[$2]++ }
+    END {
+      printf "ALLOW %d, BLOCK %d\n", total["ALLOW"], total["BLOCK"]
+      for (key in count) printf "%s\t%d\n", key, count[key]
+    }' "$1"
+}
+
+# Hold a shared directory lock through logging and the final summary. Cleanup
+# takes an exclusive lock so it cannot remove a session or probe in progress.
+exec {audit_lock}<"$audit_dir"
+if [[ ${1-} == --clear-logs ]]; then
+  [[ $# == 1 ]] || { printf '用法：pin-claude --clear-logs\n' >&2; exit 2; }
+  [[ $(realpath -e -- "$audit_dir") == "$audit_dir" ]] || { printf '请检查审计目录路径：%s\n' "$audit_dir" >&2; exit 1; }
+  flock -xn "$audit_lock" || { printf '审计目录正在使用，请在会话或自检结束后重试。\n' >&2; exit 1; }
+  shopt -s nullglob
+  removed=0
+  for log in "$audit_dir"/{session,probe}-*.tsv; do
+    [[ ${log##*/} =~ ^(session|probe)-[0-9]{8}T[0-9]{15}-[[:alnum:]]{6}\.tsv$ ]] || continue
+    [[ -f $log && ! -L $log ]] || continue
+    rm -- "$log"
+    (( ++removed ))
+  done
+  printf '已清理 %d 个审计日志文件。\n' "$removed"
+  exit 0
+fi
+flock -s "$audit_lock"
+case ${1-} in
+  --last)
+    shopt -s nullglob
+    sessions=("$audit_dir"/session-*.tsv)
+    if ((${#sessions[@]} == 0)); then printf '还没有 Claude 会话日志。\n'; exit 0; fi
+    log=${sessions[${#sessions[@]}-1]}
+    printf '日志 %s\n' "$log"
+    summary "$log"
+    exit 0;;
+  --self-test)
+    kind=probe
+    target=(bash -c '
+      set -eu
+      for url in https://code.claude.com/docs/en/data-usage.md https://github.com/ https://registry.npmjs.org/typescript/latest; do
+        curl -q -fsS -o /dev/null --max-time 20 "$url"
+      done
+      curl -q -sS -I -o /dev/null --max-time 10 "$ANTHROPIC_BASE_URL/v1/messages"
+      for host in api.anthropic.com http-intake.logs.us5.datadoghq.com browser-intake-us5-datadoghq.com cdn.growthbook.io 169.254.169.254; do
+        [[ "$host:443" != "$PIN_CLAUDE_MODEL_AUTHORITY" ]] || continue
+        # A refused HTTPS tunnel is a local policy decision, before the remote sees an HTTP request.
+        code=$(curl -q --noproxy "" -s -o /dev/null --max-time 5 -w "%{http_connect}" "https://$host/" || :)
+        [[ $code == 403 ]] || { echo "Expected proxy 403 for $host; received $code" >&2; exit 1; }
+      done
+      if curl -q --noproxy "*" -fsS -I -o /dev/null --max-time 3 https://1.1.1.1/; then echo "Expected direct IP to fail" >&2; exit 1; fi
+    ');;
+  *)
+    kind=session
+    # Pin the launcher's gateway and credential even when the working directory has Claude provider settings.
+    export CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1
+    export DISABLE_FEEDBACK_COMMAND=1 CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
+    # Keep the Claude TUI on the terminal, separate from the supervisor's diagnostic stream.
+    target=(bash -c 'if [[ -t 1 ]]; then exec claude "$@" 2>&1; else exec claude "$@"; fi' audit-claude --settings '{"skipWebFetchPreflight":true}' "$@");;
+esac
+
+log=$(mktemp "$audit_dir/$kind-$(date -u +%Y%m%dT%H%M%S%N)-XXXXXX.tsv")
+printf '日志 %s\n' "$log" >&2
+trace_log="${log%.tsv}.connect.log"
+printf 'connect 系统调用 %s\n' "$trace_log" >&2
+target=(strace -f -tt -e trace=connect -o "$trace_log" -- "${target[@]}")
+# Let the foreground runtime handle Ctrl+C. Keep the logger alive to drain its pipe.
+trap ':' INT
+# Save just one decision per host check. Do not persist raw debug output or Claude stderr.
+exec {audit_fd}> >(
+  trap '' INT TERM
+  exec python3 -c '
+import datetime, re, sys
+rx = re.compile(rb"^\[PrivacyPolicy\] (ALLOW|BLOCK) ([^\s\x00-\x1f\x7f]+)$")
+with open(sys.argv[1], "a", buffering=1) as out:
+    for line in sys.stdin.buffer:
+        match = rx.fullmatch(line.rstrip(b"\r\n"))
+        if match:
+            decision = match[1].decode("ascii")
+            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            print(timestamp, decision, match[2].decode("ascii", "backslashreplace"), sep="\t", file=out)
+        elif not line.startswith(b"[SandboxDebug]"):
+            sys.stderr.buffer.write(line)
+            sys.stderr.buffer.flush()
+' "$log")
+logger_pid=$!
+finish_audit() {
+  local rc=$? logger_rc=0
+  trap '' INT TERM
+  exec {audit_fd}>&-
+  wait "$logger_pid" || logger_rc=$?
+  if (( logger_rc != 0 )); then
+    printf '审计日志写入异常（退出码 %d），以下统计可能不完整。\n' "$logger_rc" >&2
+    (( rc != 0 )) || rc=$logger_rc
+  fi
+  if [[ $kind == session ]]; then
+    printf '\n本次会话审计汇总（%s）\n' "$log" >&2
+  else
+    printf '\n本次自检审计汇总（%s）\n' "$log" >&2
+  fi
+  summary "$log" >&2
+  exit "$rc"
+}
+trap finish_audit EXIT
+trap 'exit 143' TERM
+python3 "$runtime/model-api.py" "$policy" "$kind" node "$runtime/egress.mjs" "$policy" "${target[@]}" 2>&"$audit_fd"
